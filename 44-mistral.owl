@@ -1,0 +1,293 @@
+widget "mistral" {
+  meta { owl: 24 }
+  page: 1
+  order: 40
+  size: 3x2
+  minSize: 2x2
+
+  // Mistral API key as a `secret`: kept encrypted on the phone, never in this file and
+  // never in an environment variable (vibe-cli's own subscription uses MISTRAL_API_KEY).
+  state key = null secret
+  state model = "mistral-large-latest" persist
+  state budget = 1000000 persist        // token budget, for the "remaining" figure
+  state used = 0 persist                // tokens consumed, summed from the API's usage answers
+  state messages = [] persist           // chat history: [{role, content, time}]
+  state answer = 0                      // post() answer receiver; 0 so the first answer counts as a change
+  state busy = false
+  state problem = ""
+  state pendingImg = ""
+  state imgB64 = ""
+  state showSettings = false
+  state modelMenu = false
+  state confirmNew = false
+  state expanded = {}                   // which messages' reasoning is open, by index
+
+  source now = clock every 1m
+  source said = android.speech
+  // Newest images in ~/Downloads (shared to Linux from another app, or picked with `omalauncher pick`).
+  source imgs = cmd("""
+    out=$(find ~/Downloads -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \) -printf '%T@\t%f\t%p\n' 2>/dev/null | sort -rn | head -12 | awk -F'\t' '{printf "{\"path\":\"%s\",\"name\":\"%s\"},", $3, $2}' | sed 's/,$//')
+    if [ -z "$out" ]; then echo '[]'; else echo "[$out]"; fi
+  """) every 10s json optional
+
+  let images = imgs ?? []
+  let remaining = max(budget - used, 0)
+  let apiUrl = "https://api.mistral.ai/v1/chat/completions"
+  // Models offered in the dropdown.
+  let models = [
+    {id: "mistral-large-latest", name: "mistral large"},
+    {id: "mistral-medium-latest", name: "mistral medium"},
+    {id: "mistral-small-latest", name: "mistral small"},
+    {id: "magistral-medium-latest", name: "magistral medium · denkt"},
+    {id: "magistral-small-latest", name: "magistral small · denkt"},
+    {id: "pixtral-large-latest", name: "pixtral large · bilder"}
+  ]
+  let modelLabel = find(models, m => m.id == model).name ?? model
+  // Display form of the history: an answer whose content is a parts array
+  // ([{type: "thinking", ...}, {type: "text", ...}]) is split into text + reasoning.
+  let shown = map(messages, m => merge(m, {
+    content: startsWith(toJson(m.content ?? ""), "[") ? join(map(filter(m.content, p => p.type == "text"), p => p.text ?? ""), "\n") : m.content,
+    reasoning: m.reasoning ?? (startsWith(toJson(m.content ?? ""), "[") ? join(map(filter(m.content, p => p.type == "thinking"), p => startsWith(toJson(p.thinking ?? ""), "\"") ? (p.thinking ?? "") : join(map(p.thinking ?? [], c => c.text ?? ""), "\n")), "\n") : "")
+  }))
+
+  // Voice input: when dictation ends, send what was heard to the agent.
+  on said.final {
+    if value != "" && key != null && !busy {
+      messages = messages + [{role: "user", content: value, time: now}]
+      busy = true
+      problem = ""
+      answer = post(apiUrl, {model: model, messages: messages.map(m => {role: m.role, content: m.content}), max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+    }
+  }
+
+  // The chat answer: append it and count its tokens.
+  on answer {
+    busy = false
+    if value.ok {
+      // content is either a plain string or a JSON array of parts: [{type: "thinking", ...}, {type: "text", ...}]
+      let raw = value.out.choices[0].message.content ?? ""
+      let arr = startsWith(toJson(raw), "[")
+      let reply = arr ? join(map(filter(raw, p => p.type == "text"), p => p.text ?? ""), "\n") : raw
+      let think = arr ? join(map(filter(raw, p => p.type == "thinking"), p => startsWith(toJson(p.thinking ?? ""), "\"") ? (p.thinking ?? "") : join(map(p.thinking ?? [], c => c.text ?? ""), "\n")), "\n") : (value.out.choices[0].message.reasoning_content ?? value.out.choices[0].message.reasoning ?? "")
+      let reason = len(think) > 8000 ? sub(think, 0, 8000) : think
+      messages = messages + [{role: "assistant", content: reply, reasoning: reason, time: now}]
+      used = used + (value.out.usage.total_tokens ?? 0)
+      problem = ""
+    } else {
+      problem = "Fehler ${value.code}: ${value.err ?? ""}"
+    }
+    if len(messages) > 60 { messages = drop(messages, len(messages) - 60) }
+  }
+
+  // An image from ~/Downloads was base64'd: send it as an image message.
+  on imgB64 {
+    if value != "" && pendingImg != "" {
+      let mime = first(lines(value))
+      let b64 = last(lines(value))
+      let name = last(split(pendingImg, "/"))
+      messages = messages + [{role: "user", content: "📷 ${name}", time: now}]
+      let apiText = messages.map(m => {role: m.role, content: m.content})
+      let apiMsgs = set(apiText, len(apiText) - 1, {role: "user", content: [{type: "text", text: "Beschreibe dieses Bild."}, {type: "image_url", image_url: {url: "data:${mime};base64,${b64}"}}]})
+      busy = true
+      problem = ""
+      answer = post(apiUrl, {model: model, messages: apiMsgs, max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+      pendingImg = ""
+      imgB64 = ""
+    }
+  }
+
+  onTap: screen()
+
+  Column {
+    gap: 4
+    Row {
+      gap: 6
+      align: center
+      Text { text: "mistral"; style: muted; weight: 1 }
+      Text { text: key == null ? "kein api key" : busy ? "…denkt" : "bereit"; style: small; color: key == null ? red : accent }
+    }
+    Row {
+      gap: 6
+      Button {
+        text: "🎤"
+        weight: 1
+        onTap: { speech("start"); screen() }
+      }
+      Button {
+        text: "🖼"
+        weight: 1
+        onTap: screen()
+      }
+    }
+    Text {
+      text: "tokens: ${fmtNum(used, {compact: true})} verbraucht · ${fmtNum(remaining, {compact: true})} frei"
+      style: small
+      color: muted
+    }
+    if problem != "" {
+      Text { text: problem; style: small; color: red; maxLines: 1 }
+    }
+  }
+
+  screen {
+    title: "mistral"
+    Column {
+      padding: 12
+      gap: 8
+      Row {
+        gap: 8
+        align: center
+        Text {
+          text: "tokens ${fmtNum(used, {compact: true})} / ${fmtNum(budget, {compact: true})} · frei ${fmtNum(remaining, {compact: true})}"
+          style: small
+          color: muted
+          weight: 1
+        }
+        Text {
+          text: confirmNew ? "wirklich?" : "＋ neu"
+          style: small
+          color: confirmNew ? red : muted
+          onTap: {
+            if confirmNew {
+              messages = []
+              expanded = {}
+              problem = ""
+              busy = false
+              confirmNew = false
+            } else {
+              confirmNew = true
+            }
+          }
+        }
+        Text { text: "⚙"; color: accent; onTap: showSettings = !showSettings }
+        Text { text: "✕"; color: muted; onTap: close() }
+      }
+      if showSettings {
+        if key == null {
+          Input { placeholder: "Mistral API Key"; password: true; focus: true; onSubmit: key = trim(value) }
+        } else {
+          Row {
+            gap: 8
+            align: center
+            Text { text: "key ✓ ändern"; style: small; color: accent; onTap: key = null }
+            Box {
+              weight: 1
+              Row {
+                gap: 6
+                align: center
+                padding: [10, 6]
+                border: 1
+                borderColor: border
+                radius: 6 * corners
+                Text { text: modelLabel; weight: 1; maxLines: 1 }
+                Text { text: "▾"; color: muted }
+                onTap: modelMenu = true
+              }
+              Popup {
+                visible: modelMenu
+                position: below
+                onDismiss: modelMenu = false
+                width: 240
+                for m in models key m.id {
+                  Text {
+                    text: m.id == model ? "● ${m.name}" : "　${m.name}"
+                    fill: width
+                    padding: [10, 8]
+                    color: m.id == model ? accent : foreground
+                    onTap: { model = m.id; modelMenu = false }
+                  }
+                }
+              }
+            }
+            Input { width: 90; text: "${budget}"; placeholder: "budget"; onSubmit: { let b = num(trim(value), 0); if b > 0 { budget = b } } }
+          }
+        }
+      }
+      if problem != "" { Text { text: problem; color: red; style: small } }
+      if key == null {
+        Text {
+          text: "Über ⚙ den Mistral API Key eingeben. Er wird verschlüsselt auf dem Telefon gespeichert — nicht in einer Umgebungsvariable (vibe-cli) und nicht in dieser Datei."
+          color: muted
+          style: small
+        }
+      } else {
+        Column {
+          scroll: true
+          weight: 1
+          gap: 8
+          onPull: refresh()
+          if len(messages) == 0 && !busy { Text { text: "🎤 drücken oder unten eine Frage stellen…"; color: muted } }
+          for m, i in shown {
+            Column {
+              gap: 2
+              Text {
+                text: m.role == "user" ? "du · ${fmtTime(m.time, "HH:mm")}" : "mistral · ${fmtTime(m.time, "HH:mm")}"
+                style: label
+                color: m.role == "user" ? accent : muted
+              }
+              Text { text: m.content; align: m.role == "user" ? "end" : "start" }
+              if m.role == "assistant" && m.reasoning != null && m.reasoning != "" {
+                Column {
+                  gap: 2
+                  Text {
+                    text: get(expanded, "${i}", false) ? "🧠 Denkprozess ▾ ausblenden" : "🧠 Denkprozess ▸ anzeigen"
+                    style: small
+                    color: accent
+                    onTap: expanded = set(expanded, "${i}", !get(expanded, "${i}", false))
+                  }
+                  if get(expanded, "${i}", false) {
+                    Text { text: m.reasoning; style: small; color: muted }
+                  }
+                }
+              }
+            }
+          }
+          if busy { Text { text: "mistral antwortet…"; color: muted; style: small } }
+        }
+        Row {
+          gap: 8
+          align: center
+          Button { text: said.listening ? "⏹" : "🎤"; onTap: speech("toggle") }
+          Input {
+            weight: 1
+            lines: 3
+            placeholder: "nachricht an mistral…"
+            clear: true
+            onSubmit: {
+              if value != "" && key != null && !busy {
+                messages = messages + [{role: "user", content: value, time: now}]
+                busy = true
+                problem = ""
+                answer = post(apiUrl, {model: model, messages: messages.map(m => {role: m.role, content: m.content}), max_tokens: 1024}, {Authorization: "Bearer ${key}", "Content-Type": "application/json"})
+              }
+            }
+          }
+        }
+        Row {
+          gap: 8
+          align: center
+          Button { text: "📁 wählen"; onTap: terminal("omalauncher pick") }
+          Row {
+            scroll: true
+            gap: 6
+            weight: 1
+            if len(images) == 0 { Text { text: "keine Bilder in ~/Downloads"; style: small; color: muted } }
+            for img in images {
+              Image {
+                src: img.path
+                size: 44
+                radius: 8 * corners
+                onTap: {
+                  if !busy && key != null {
+                    pendingImg = img.path
+                    imgB64 = run("f=${sh(img.path)}; if command -v magick >/dev/null 2>&1; then echo image/jpeg; magick \"$f\" -auto-orient -resize '1024x1024>' -quality 82 jpg:- 2>/dev/null | base64 -w0; elif command -v convert >/dev/null 2>&1; then echo image/jpeg; convert \"$f\" -auto-orient -resize '1024x1024>' -quality 82 jpg:- 2>/dev/null | base64 -w0; else case \"$f\" in *.png) echo image/png;; *.webp) echo image/webp;; *.gif) echo image/gif;; *) echo image/jpeg;; esac; base64 -w0 \"$f\"; fi")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
