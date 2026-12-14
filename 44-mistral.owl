@@ -22,8 +22,14 @@ widget "mistral" {
   state confirmNew = false
   state expanded = {}                   // which messages' reasoning is open, by index
 
+  // Official Mistral "M" logo (simple-icons, brand color #FA520F), embedded so the widget stays one self-contained file.
+  asset logo = base64"PHN2ZyBmaWxsPSIjRkE1MjBGIiByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU+TWlzdHJhbCBBSTwvdGl0bGU+PHBhdGggZD0iTTE3LjE0MyAzLjQyOXYzLjQyOGgtMy40Mjl2My40MjloLTMuNDI4VjYuODU3SDYuODU3VjMuNDNIMy40M3YxMy43MTRIMHYzLjQyOGgxMC4yODZ2LTMuNDI4SDYuODU3di0zLjQyOWgzLjQyOXYzLjQyOWgzLjQyOXYtMy40MjloMy40Mjh2My40MjloLTMuNDI4djMuNDI4SDI0di0zLjQyOGgtMy40M1YzLjQyOXoiLz48L3N2Zz4="
+
   source now = clock every 1m
   source said = android.speech
+  // Billing budget from Mistral's billing API (same key as the chat), like the Omarchy plugin ralf.mistral-usage.
+  source bill = http(key == null ? null : "https://api.mistral.ai/v1/billing/budget", {Authorization: "Bearer ${key}"}) every 5m timeout 15s json status
+  source sub = http(key == null ? null : "https://api.mistral.ai/v1/billing/subscription", {Authorization: "Bearer ${key}"}) every 30m timeout 15s json status
   // Newest images in ~/Downloads (shared to Linux from another app, or picked with `omalauncher pick`).
   source imgs = cmd("""
     out=$(find ~/Downloads -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \) -printf '%T@\t%f\t%p\n' 2>/dev/null | sort -rn | head -12 | awk -F'\t' '{printf "{\"path\":\"%s\",\"name\":\"%s\"},", $3, $2}' | sed 's/,$//')
@@ -43,6 +49,29 @@ widget "mistral" {
     {id: "pixtral-large-latest", name: "pixtral large · bilder"}
   ]
   let modelLabel = find(models, m => m.id == model).name ?? model
+  // Usage metric from /v1/billing/budget: vibe_budget and api_budget, each with
+  // usage_percentage, initial_budget, currency, reset_at, payg_enabled.
+  let vb = bill != null && bill.ok == true ? bill.out.vibe_budget : null
+  let ab = bill != null && bill.ok == true ? bill.out.api_budget : null
+  let apct = ab == null ? null : num(ab.usage_percentage, null)
+  let vpct = vb == null ? null : num(vb.usage_percentage, null)
+  let pct = apct ?? vpct ?? 0
+  let hist = history(pct, 36)
+  let curA = ab == null || ab.currency == null ? "" : ab.currency == "EUR" ? "€" : ab.currency == "USD" ? "$" : ab.currency == "GBP" ? "£" : "${ab.currency} "
+  let spentA = ab == null || apct == null || ab.initial_budget == null ? null : num(ab.initial_budget, 0) * apct / 100
+  let resetA = ab != null && ab.reset_at != null ? parseTime(ab.reset_at) : null
+  let plan = sub != null && sub.ok == true && sub.out != null ? sub.out.plan_name ?? "" : ""
+
+  // One budget meter bar: label, Progress fill, percent; red from 90% on.
+  component MeterRow(lbl, p) {
+    Row {
+      gap: 6
+      align: center
+      Text { text: lbl; style: small; color: muted; width: 30 }
+      Progress { value: p; max: 100; color: p >= 90 ? red : accent; weight: 1; height: 8 }
+      Text { text: "${round(p)}%"; style: small; color: p >= 90 ? red : muted; width: 34; align: end }
+    }
+  }
   // Display form of the history: an answer whose content is a parts array
   // ([{type: "thinking", ...}, {type: "text", ...}]) is split into text + reasoning.
   let shown = map(messages, m => merge(m, {
@@ -103,7 +132,8 @@ widget "mistral" {
     Row {
       gap: 6
       align: center
-      Text { text: "mistral"; style: muted; weight: 1 }
+      Image { src: logo; size: 20 }
+      Text { text: "mistral"; style: muted; weight: 1; maxLines: 1 }
       Text { text: key == null ? "kein api key" : busy ? "…denkt" : "bereit"; style: small; color: key == null ? red : accent }
     }
     Row {
@@ -124,6 +154,13 @@ widget "mistral" {
       style: small
       color: muted
     }
+    if bill != null && bill.ok == true {
+      Column {
+        gap: 2
+        if ab != null { MeterRow { lbl: "api"; p: apct ?? 0 } }
+        if vb != null { MeterRow { lbl: "vibe"; p: vpct ?? 0 } }
+      }
+    }
     if problem != "" {
       Text { text: problem; style: small; color: red; maxLines: 1 }
     }
@@ -137,6 +174,7 @@ widget "mistral" {
       Row {
         gap: 8
         align: center
+        Image { src: logo; size: 18 }
         Text {
           text: "tokens ${fmtNum(used, {compact: true})} / ${fmtNum(budget, {compact: true})} · frei ${fmtNum(remaining, {compact: true})}"
           style: small
@@ -161,6 +199,46 @@ widget "mistral" {
         }
         Text { text: "⚙"; color: accent; onTap: showSettings = !showSettings }
         Text { text: "✕"; color: muted; onTap: close() }
+      }
+      if bill != null && bill.ok == true {
+        Column {
+          gap: 4
+          if ab != null {
+            Row {
+              gap: 6
+              align: center
+              Text { text: "api budget${plan != "" ? " · ${plan}" : ""}"; style: small; color: muted; weight: 1 }
+              if resetA != null { Text { text: "reset in ${fmtDuration(max(resetA - now, 0))}"; style: small; color: muted } }
+              Text { text: "${round(apct ?? 0)}%"; style: small; bold: true; color: (apct ?? 0) >= 90 ? red : foreground }
+            }
+            Progress { value: apct ?? 0; max: 100; color: (apct ?? 0) >= 90 ? red : accent; track: alpha(foreground, 0.15) }
+            if ab.initial_budget != null {
+              Text { text: "${curA}${fixed(spentA ?? 0, 2)} von ${curA}${fixed(num(ab.initial_budget, 0), 0)}"; style: small; color: muted }
+            }
+          }
+          if vb != null {
+            Row {
+              gap: 6
+              align: center
+              Text { text: "vibe budget${vb.payg_enabled == true ? " · PAYG" : ""}"; style: small; color: muted; weight: 1 }
+              Text { text: "${round(vpct ?? 0)}%"; style: small; bold: true; color: (vpct ?? 0) >= 90 ? red : foreground }
+            }
+            Progress { value: vpct ?? 0; max: 100; color: (vpct ?? 0) >= 90 ? red : accent; track: alpha(foreground, 0.15) }
+          }
+          if len(hist) > 1 {
+            Text { text: "verlauf · ${len(hist)} messungen"; style: small; color: muted }
+            Row {
+              height: 28
+              gap: 2
+              align: bottom
+              for v in hist {
+                Box { width: 6; height: max(2, 26 * v / 100); radius: 2; background: v >= 90 ? red : accent }
+              }
+            }
+          }
+        }
+      } else if bill != null && bill.ok == false {
+        Text { text: "billing: HTTP ${bill.code} ${bill.err ?? ""}"; color: red; style: small }
       }
       if showSettings {
         if key == null {
