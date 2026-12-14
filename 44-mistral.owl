@@ -1,5 +1,11 @@
 widget "mistral" {
-  meta { owl: 24 }
+  meta {
+    description: "Chat with Mistral from your home screen: voice input, images, markdown answers with collapsible reasoning, model picker and live usage bars."
+    version: "1.0"
+    license: "MIT"
+    category: "productivity"
+    owl: 24
+  }
   page: 1
   order: 40
   size: 3x2
